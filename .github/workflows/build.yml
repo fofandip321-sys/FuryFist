@@ -29,6 +29,15 @@ jobs:
       - name: Install Buildozer
         run: pip install buildozer "cython<3"
 
+      # Workaround: Buildozer tries to install a broken pre-release of the Android
+      # build-tools. First run lets it download its SDK (and stop at that problem),
+      # then we install a stable build-tools version by hand.
+      - name: Prepare Android SDK
+        run: |
+          buildozer android debug || true
+          SDK="$HOME/.buildozer/android/platform/android-sdk"
+          "$SDK/tools/bin/sdkmanager" --sdk_root="$SDK" "build-tools;34.0.0"
+
       - name: Build debug APK
         run: buildozer -v android debug
 
