@@ -27,7 +27,7 @@ jobs:
             pkg-config libffi-dev libssl-dev zlib1g-dev libltdl-dev cmake
 
       - name: Install Buildozer
-        run: pip install buildozer "cython<3"
+        run: pip install buildozer cython
 
       # Workaround: Buildozer tries to install a broken pre-release of the Android
       # build-tools. First run lets it download its SDK (and stop at that problem),

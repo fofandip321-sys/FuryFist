@@ -1,4 +1,4 @@
-"""FURY FIST - an old-school 2D fighting game (pygame).
+"""FURY FIST - an old-school 2D fighting game (Kivy).
 
 Runs on desktop (python main.py) and on Android (built with Buildozer).
 
@@ -9,16 +9,31 @@ Touch controls: on-screen buttons (shown automatically on Android).
 import math
 import os
 import random
-import sys
+import wave
 from array import array
 
-import pygame
+from kivy.config import Config
+from kivy.utils import platform
 
-ANDROID = "ANDROID_ARGUMENT" in os.environ or hasattr(sys, "getandroidapilevel")
+ANDROID = platform == "android"
+if not ANDROID:                       # must be set before the window is created
+    Config.set("graphics", "width", "960")
+    Config.set("graphics", "height", "540")
+    Config.set("graphics", "resizable", "1")
+    Config.set("input", "mouse", "mouse,disable_multitouch")
+
+from kivy.app import App  # noqa: E402
+from kivy.clock import Clock  # noqa: E402
+from kivy.core.audio import SoundLoader  # noqa: E402
+from kivy.core.text import Label as CoreLabel  # noqa: E402
+from kivy.core.window import Window  # noqa: E402
+from kivy.graphics import (Color, Ellipse, InstructionGroup, Line, Rectangle,  # noqa: E402
+                           RoundedRectangle, Triangle)
+from kivy.uix.widget import Widget  # noqa: E402
 
 W, H = 800, 450          # logical resolution; scaled to fit any screen
 FPS = 60
-GROUND = 385             # y of the floor (fighters' feet)
+GROUND = 385             # y of the floor (fighters' feet); y grows downwards
 MAX_HP = 100
 SPEED = 3.6
 JUMP_V = -14.5
@@ -39,13 +54,126 @@ SKIN = (238, 196, 150)
 OUTLINE = (20, 15, 25)
 SHADOW = (35, 28, 45)
 
+
+class Rect:
+    """Tiny axis-aligned rectangle (y grows downwards)."""
+    __slots__ = ("x", "y", "w", "h")
+
+    def __init__(self, x, y, w, h):
+        self.x, self.y, self.w, self.h = x, y, w, h
+
+    @property
+    def right(self):
+        return self.x + self.w
+
+    @property
+    def bottom(self):
+        return self.y + self.h
+
+    def colliderect(self, o):
+        return self.x < o.right and o.x < self.right and self.y < o.bottom and o.y < self.bottom
+
+    def collidepoint(self, p):
+        return self.x <= p[0] < self.right and self.y <= p[1] < self.bottom
+
+    def inflate(self, dx, dy):
+        return Rect(self.x - dx / 2, self.y - dy / 2, self.w + dx, self.h + dy)
+
+
 # ----------------------------------------------------------------------------
-# Sound (synthesised, so there are no asset files to ship)
+# Drawing: logical 800x450 (y down) -> Kivy canvas (y up) with letterboxing
+# ----------------------------------------------------------------------------
+QUAL = 2   # text textures are rendered at 2x for sharpness
+
+
+class Gfx:
+    def __init__(self):
+        self.g = None
+        self.sc, self.ox, self.oy = 1.0, 0.0, 0.0
+        self._col = None
+        self.tex = {}
+
+    def begin(self, group, sc, ox, oy):
+        self.g, self.sc, self.ox, self.oy = group, sc, ox, oy
+        self._col = None
+        group.clear()
+
+    def X(self, x):
+        return self.ox + x * self.sc
+
+    def Y(self, y):
+        return self.oy + (H - y) * self.sc
+
+    def color(self, c):
+        if c != self._col:
+            a = c[3] if len(c) > 3 else 255
+            self.g.add(Color(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0, a / 255.0))
+            self._col = c
+
+    def rect(self, c, x, y, w, h, radius=0):
+        self.color(c)
+        pos, size = (self.X(x), self.Y(y + h)), (max(0.0, w) * self.sc, max(0.0, h) * self.sc)
+        if radius:
+            self.g.add(RoundedRectangle(pos=pos, size=size, radius=[radius * self.sc]))
+        else:
+            self.g.add(Rectangle(pos=pos, size=size))
+
+    def outline(self, c, x, y, w, h, width=2, radius=0):
+        self.color(c)
+        if radius:
+            self.g.add(Line(rounded_rectangle=(self.X(x), self.Y(y + h), w * self.sc, h * self.sc,
+                                               radius * self.sc), width=width * self.sc))
+        else:
+            self.g.add(Line(rectangle=(self.X(x), self.Y(y + h), w * self.sc, h * self.sc),
+                            width=width * self.sc))
+
+    def ellipse(self, c, x, y, w, h):
+        self.color(c)
+        self.g.add(Ellipse(pos=(self.X(x), self.Y(y + h)), size=(w * self.sc, h * self.sc)))
+
+    def circle(self, c, cx, cy, r, width=0):
+        self.color(c)
+        if width:
+            self.g.add(Line(circle=(self.X(cx), self.Y(cy), r * self.sc), width=width * self.sc))
+        else:
+            self.g.add(Ellipse(pos=(self.X(cx - r), self.Y(cy + r)), size=(2 * r * self.sc, 2 * r * self.sc)))
+
+    def line(self, c, a, b, w=1):
+        self.color(c)
+        self.g.add(Line(points=[self.X(a[0]), self.Y(a[1]), self.X(b[0]), self.Y(b[1])],
+                        width=max(1.0, w * self.sc), cap="round"))
+
+    def tri(self, c, p1, p2, p3):
+        self.color(c)
+        self.g.add(Triangle(points=[self.X(p1[0]), self.Y(p1[1]), self.X(p2[0]), self.Y(p2[1]),
+                                    self.X(p3[0]), self.Y(p3[1])]))
+
+    def text(self, s, size, pos, color=(255, 255, 255), anchor="center"):
+        if not s:
+            return
+        key = (s, size)
+        tex = self.tex.get(key)
+        if tex is None:
+            lab = CoreLabel(text=s, font_size=size * 0.75 * QUAL)
+            lab.refresh()
+            tex = self.tex[key] = lab.texture
+        tw, th = tex.width / QUAL, tex.height / QUAL
+        x0 = pos[0] - (tw / 2 if anchor == "center" else tw if anchor == "midright" else 0)
+        y0 = pos[1] - th / 2
+        for dx, dy, col in ((-2, 0, (0, 0, 0)), (2, 0, (0, 0, 0)), (0, -2, (0, 0, 0)),
+                            (0, 2, (0, 0, 0)), (0, 0, color)):
+            self.color(col)
+            self.g.add(Rectangle(texture=tex, pos=(self.X(x0 + dx), self.Y(y0 + dy + th)),
+                                 size=(tw * self.sc, th * self.sc)))
+
+
+# ----------------------------------------------------------------------------
+# Sound (synthesised into small WAV files at startup, so there are no assets)
 # ----------------------------------------------------------------------------
 SND = {}
 
 
-def make_sound(freq, ms, noise=0.0, vol=0.5, sweep=0.0):
+def write_wav(path, freq, ms, noise=0.0, vol=0.5, sweep=0.0):
     rate = 22050
     n = int(rate * ms / 1000)
     buf = array("h")
@@ -55,24 +183,41 @@ def make_sound(freq, ms, noise=0.0, vol=0.5, sweep=0.0):
         phase += 2 * math.pi * (freq + sweep * i / n) / rate
         s = math.sin(phase) * (1 - noise) + random.uniform(-1, 1) * noise
         buf.append(int(s * env * vol * 32767))
-    return pygame.mixer.Sound(buffer=buf.tobytes())
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(buf.tobytes())
 
 
-def init_sound():
+def init_sound(folder):
+    specs = {
+        "whoosh": (500, 90, 0.9, 0.25, -300),
+        "hit": (150, 130, 0.6, 0.6, -80),
+        "block": (320, 70, 0.2, 0.4, 0),
+        "ko": (120, 500, 0.3, 0.6, -90),
+        "fight": (660, 160, 0.0, 0.4, 0),
+    }
     try:
-        SND["whoosh"] = make_sound(500, 90, noise=0.9, vol=0.25, sweep=-300)
-        SND["hit"] = make_sound(150, 130, noise=0.6, vol=0.6, sweep=-80)
-        SND["block"] = make_sound(320, 70, noise=0.2, vol=0.4)
-        SND["ko"] = make_sound(120, 500, noise=0.3, vol=0.6, sweep=-90)
-        SND["fight"] = make_sound(660, 160, vol=0.4)
-    except Exception as exc:  # no audio device etc. - the game still works
+        os.makedirs(folder, exist_ok=True)
+        for name, args in specs.items():
+            path = os.path.join(folder, name + ".wav")
+            write_wav(path, *args)
+            snd = SoundLoader.load(path)
+            if snd:
+                SND[name] = snd
+    except Exception as exc:  # no audio etc. - the game still works
         print("sound disabled:", exc)
 
 
 def play(name):
     snd = SND.get(name)
     if snd:
-        snd.play()
+        try:
+            snd.stop()
+            snd.play()
+        except Exception:
+            pass
 
 
 # ----------------------------------------------------------------------------
@@ -86,43 +231,35 @@ class Pad:
         self.pressed = set()
 
 
-def to_logical(px, py):
-    """Window pixel -> logical (800x450) coordinates, accounting for letterboxing."""
-    ww, wh = pygame.display.get_surface().get_size()
-    sc = min(ww / W, wh / H)
-    ox, oy = (ww - W * sc) / 2, (wh - H * sc) / 2
-    return ((px - ox) / sc, (py - oy) / sc)
-
-
 class Controls(Pad):
     """Keyboard + on-screen touch buttons merged into one Pad."""
 
+    # Kivy/SDL key codes: arrows 273-276, letters = lowercase ASCII
     KEYS = {
-        "left": (pygame.K_LEFT, pygame.K_a),
-        "right": (pygame.K_RIGHT, pygame.K_d),
-        "up": (pygame.K_UP, pygame.K_w),
-        "down": (pygame.K_DOWN, pygame.K_s),
-        "punch": (pygame.K_z, pygame.K_j),
-        "kick": (pygame.K_x, pygame.K_k),
+        "left": (276, 97),    # left arrow, a
+        "right": (275, 100),  # right arrow, d
+        "up": (273, 119),     # up arrow, w
+        "down": (274, 115),   # down arrow, s
+        "punch": (122, 106),  # z, j
+        "kick": (120, 107),   # x, k
     }
 
     def __init__(self):
         super().__init__()
-        self.fingers = {}        # finger id -> logical position
+        self.keys = set()
+        self.fingers = {}        # touch uid -> logical position
         cx, cy, s, g = 125, 332, 68, 8
         self.buttons = {
-            "up": pygame.Rect(cx - s // 2, cy - s // 2 - s - g, s, s),
-            "down": pygame.Rect(cx - s // 2, cy - s // 2 + s + g, s, s),
-            "left": pygame.Rect(cx - s // 2 - s - g, cy - s // 2, s, s),
-            "right": pygame.Rect(cx - s // 2 + s + g, cy - s // 2, s, s),
-            "punch": pygame.Rect(W - 205, 345, 90, 90),
-            "kick": pygame.Rect(W - 100, 300, 90, 90),
+            "up": Rect(cx - s // 2, cy - s // 2 - s - g, s, s),
+            "down": Rect(cx - s // 2, cy - s // 2 + s + g, s, s),
+            "left": Rect(cx - s // 2 - s - g, cy - s // 2, s, s),
+            "right": Rect(cx - s // 2 + s + g, cy - s // 2, s, s),
+            "punch": Rect(W - 205, 345, 90, 90),
+            "kick": Rect(W - 100, 300, 90, 90),
         }
-        self.skins = {}
 
     def update(self):
-        keys = pygame.key.get_pressed()
-        held = {n for n, ks in self.KEYS.items() if any(keys[k] for k in ks)}
+        held = {n for n, ks in self.KEYS.items() if any(k in self.keys for k in ks)}
         for pos in self.fingers.values():
             for name, rect in self.buttons.items():
                 if rect.inflate(10, 10).collidepoint(pos):
@@ -130,32 +267,24 @@ class Controls(Pad):
         self.pressed = held - self.held
         self.held = held
 
-    def build_skins(self, font):
+    def draw(self, g):
         for name, r in self.buttons.items():
-            pair = []
-            for pressed in (False, True):
-                sf = pygame.Surface(r.size, pygame.SRCALPHA)
-                box = sf.get_rect()
-                pygame.draw.rect(sf, (255, 255, 255, 120 if pressed else 50), box, border_radius=14)
-                pygame.draw.rect(sf, (255, 255, 255, 170), box, 3, border_radius=14)
-                cx, cy, w, h = r.w // 2, r.h // 2, r.w, r.h
-                if name in ("punch", "kick"):
-                    img = font.render("P" if name == "punch" else "K", True, (255, 255, 255))
-                    sf.blit(img, img.get_rect(center=(cx, cy)))
-                else:
-                    pts = {
-                        "up": [(cx, 14), (cx - 18, h - 18), (cx + 18, h - 18)],
-                        "down": [(cx, h - 14), (cx - 18, 18), (cx + 18, 18)],
-                        "left": [(14, cy), (w - 18, cy - 18), (w - 18, cy + 18)],
-                        "right": [(w - 14, cy), (18, cy - 18), (18, cy + 18)],
-                    }[name]
-                    pygame.draw.polygon(sf, (255, 255, 255, 210), pts)
-                pair.append(sf)
-            self.skins[name] = pair
-
-    def draw(self, surf):
-        for name, rect in self.buttons.items():
-            surf.blit(self.skins[name][name in self.held], rect)
+            on = name in self.held
+            g.rect((255, 255, 255, 120 if on else 50), r.x, r.y, r.w, r.h, 14)
+            g.outline((255, 255, 255, 170), r.x, r.y, r.w, r.h, 3, 14)
+            cx, cy = r.x + r.w / 2, r.y + r.h / 2
+            if name in ("punch", "kick"):
+                g.text("P" if name == "punch" else "K", 40, (cx, cy))
+                continue
+            col = (255, 255, 255, 210)
+            if name == "up":
+                g.tri(col, (cx, r.y + 14), (cx - 18, r.bottom - 18), (cx + 18, r.bottom - 18))
+            elif name == "down":
+                g.tri(col, (cx, r.bottom - 14), (cx - 18, r.y + 18), (cx + 18, r.y + 18))
+            elif name == "left":
+                g.tri(col, (r.x + 14, cy), (r.right - 18, cy - 18), (r.right - 18, cy + 18))
+            else:
+                g.tri(col, (r.right - 14, cy), (r.x + 18, cy - 18), (r.x + 18, cy + 18))
 
 
 # ----------------------------------------------------------------------------
@@ -211,14 +340,6 @@ class AI:
 # ----------------------------------------------------------------------------
 # Fighter
 # ----------------------------------------------------------------------------
-def limb(surf, color, a, b, w):
-    a = (int(a[0]), int(a[1]))
-    b = (int(b[0]), int(b[1]))
-    pygame.draw.line(surf, color, a, b, w)
-    pygame.draw.circle(surf, color, a, w // 2)
-    pygame.draw.circle(surf, color, b, w // 2)
-
-
 class Fighter:
     def __init__(self, x, facing, body, accent, name):
         self.sx, self.sf = x, facing
@@ -247,16 +368,16 @@ class Fighter:
 
     def hurtbox(self):
         if self.state == "ko" and self.grounded:
-            return pygame.Rect(int(self.x - 45), int(self.y - 22), 90, 22)
+            return Rect(self.x - 45, self.y - 22, 90, 22)
         h = 70 if (self.crouch and self.grounded) else (110 if self.grounded else 100)
-        return pygame.Rect(int(self.x - 20), int(self.y - h), 40, h)
+        return Rect(self.x - 20, self.y - h, 40, h)
 
     def attack_rect(self):
         m = MOVES[self.move]
         a = self.x + self.facing * 15
         b = self.x + self.facing * (20 + m["reach"])
         left, right = min(a, b), max(a, b)
-        return pygame.Rect(int(left), int(self.y + m["y0"]), int(right - left), m["y1"] - m["y0"])
+        return Rect(left, self.y + m["y0"], right - left, m["y1"] - m["y0"])
 
     def start(self, name):
         self.state, self.move, self.t, self.landed = "attack", name, 0, False
@@ -337,11 +458,11 @@ class Fighter:
             self.shown_hp = max(float(self.hp), self.shown_hp - 0.5)
 
     # -- drawing -------------------------------------------------------------
-    def draw(self, s):
+    def draw(self, g):
         f = self.facing
         x, y = self.x, self.y
         sw = max(16, 60 - int((GROUND - y) / 3))
-        pygame.draw.ellipse(s, SHADOW, (int(x - sw / 2), GROUND - 5, sw, 10))
+        g.ellipse(SHADOW, x - sw / 2, GROUND - 5, sw, 10)
         pants = tuple(int(v * 0.55) for v in self.body)
         flash = self.state in ("hit", "ko") and (self.anim // 3) % 2 == 0
         gi = (255, 255, 255) if flash else self.body
@@ -349,12 +470,12 @@ class Fighter:
         if self.state == "ko" and self.grounded:      # lying on the floor
             def seg(a, b, color, th):
                 x0, x1 = sorted((x + f * a, x + f * b))
-                pygame.draw.rect(s, color, (int(x0), int(y - th), int(x1 - x0), th), border_radius=5)
+                g.rect(color, x0, y - th, x1 - x0, th, 5)
             seg(-40, 8, gi, 22)
             seg(8, 46, pants, 18)
-            head = (int(x - f * 52), int(y - 14))
-            pygame.draw.circle(s, SKIN, head, 13)
-            pygame.draw.rect(s, self.accent, (head[0] - 3, head[1] - 13, 6, 26))
+            hx, hy = x - f * 52, y - 14
+            g.circle(SKIN, hx, hy, 13)
+            g.rect(self.accent, hx - 3, hy - 13, 6, 26)
             return
 
         crouch = self.crouch and self.grounded
@@ -377,7 +498,6 @@ class Fighter:
         sh_y = y - h * 0.78
         hip = (x + lean * 0.5, hip_y)
         shoulder = (x + lean, sh_y)
-        head = (int(x + lean), int(y - h + 13))
 
         if not self.grounded:
             back_foot, front_foot = (x - f * 12, y - 16), (x + f * 14, y - 8)
@@ -389,26 +509,26 @@ class Fighter:
             front_foot = (x + f * (20 + m["reach"] * 0.9 * ext), hip_y + 2)
 
         # back arm + back leg
-        limb(s, SKIN, shoulder, (x + f * 8 + lean, sh_y + 16), 9)
-        limb(s, pants, hip, back_foot, 13)
+        g.line(SKIN, shoulder, (x + f * 8 + lean, sh_y + 16), 9)
+        g.line(pants, hip, back_foot, 13)
         # torso
-        top = int(y - h + 26)
-        torso = pygame.Rect(0, 0, 34, max(10, int(hip_y - top)))
-        torso.midtop = (int(x + lean * 0.7), top)
-        pygame.draw.rect(s, gi, torso, border_radius=6)
-        pygame.draw.rect(s, OUTLINE, torso, 2, border_radius=6)
-        pygame.draw.rect(s, self.accent, (torso.x, torso.bottom - 8, torso.w, 6))
+        top = y - h + 26
+        th = max(10.0, hip_y - top)
+        tx = x + lean * 0.7 - 17
+        g.rect(gi, tx, top, 34, th, 6)
+        g.outline(OUTLINE, tx, top, 34, th, 2, 6)
+        g.rect(self.accent, tx, top + th - 8, 34, 6)
         # front leg + feet
-        limb(s, pants, hip, front_foot, 13)
+        g.line(pants, hip, front_foot, 13)
         for ft in (back_foot, front_foot):
-            pygame.draw.ellipse(s, OUTLINE, (int(ft[0] - 9), int(ft[1] - 5), 18, 9))
+            g.ellipse(OUTLINE, ft[0] - 9, ft[1] - 5, 18, 9)
         # head
-        pygame.draw.circle(s, SKIN, head, 13)
-        pygame.draw.ellipse(s, (25, 20, 20), (head[0] - 13, head[1] - 16, 26, 13))
-        pygame.draw.rect(s, self.accent, (head[0] - 13, head[1] - 4, 26, 5))
-        tail_end = (head[0] - f * 26, head[1] - 2 + math.sin(self.anim * 0.3) * 4)
-        pygame.draw.line(s, self.accent, (head[0] - f * 12, head[1] - 2), tail_end, 4)
-        pygame.draw.circle(s, OUTLINE, (int(head[0] + f * 6), head[1] + 1), 2)
+        hx, hy = x + lean, y - h + 13
+        g.circle(SKIN, hx, hy, 13)
+        g.ellipse((25, 20, 20), hx - 13, hy - 16, 26, 13)
+        g.rect(self.accent, hx - 13, hy - 4, 26, 5)
+        g.line(self.accent, (hx - f * 12, hy - 2), (hx - f * 26, hy - 2 + math.sin(self.anim * 0.3) * 4), 4)
+        g.circle(OUTLINE, hx + f * 6, hy + 1, 2)
         # front arm
         if self.state == "attack" and self.move == "punch":
             fist = (x + f * (18 + m["reach"] * ext), sh_y)
@@ -416,38 +536,8 @@ class Fighter:
             fist = (x + f * 16 + lean, y - h + 24)
         else:
             fist = (x + f * 20 + lean, sh_y + 12)
-        limb(s, SKIN, shoulder, fist, 10)
-        pygame.draw.circle(s, self.accent, (int(fist[0]), int(fist[1])), 7)
-
-
-# ----------------------------------------------------------------------------
-# Background
-# ----------------------------------------------------------------------------
-def make_background():
-    s = pygame.Surface((W, H))
-    top, bot = (45, 20, 95), (255, 150, 90)
-    for y in range(GROUND):
-        t = y / GROUND
-        pygame.draw.line(s, tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)), (0, y), (W, y))
-    pygame.draw.circle(s, (255, 225, 130), (W // 2, 270), 80)
-    rnd = random.Random(7)
-    x = 0
-    while x < W:                                   # skyline
-        bw, bh = rnd.randint(40, 90), rnd.randint(60, 190)
-        pygame.draw.rect(s, (32, 20, 52), (x, GROUND - bh, bw, bh))
-        for wy in range(GROUND - bh + 10, GROUND - 10, 18):
-            for wx in range(x + 8, x + bw - 8, 14):
-                if rnd.random() < 0.35:
-                    pygame.draw.rect(s, (255, 210, 110), (wx, wy, 6, 8))
-        x += bw
-    pygame.draw.rect(s, (62, 46, 74), (0, GROUND, W, H - GROUND))      # floor
-    pygame.draw.rect(s, (95, 70, 100), (0, GROUND, W, 4))
-    for i in range(1, 6):
-        yy = GROUND + i * i * 2 + 4
-        pygame.draw.line(s, (80, 60, 90), (0, yy), (W, yy))
-    for xx in range(-400, W + 400, 80):
-        pygame.draw.line(s, (80, 60, 90), (xx, GROUND + 4), (W // 2 + (xx - W // 2) * 3, H))
-    return s
+        g.line(SKIN, shoulder, fist, 10)
+        g.circle(self.accent, fist[0], fist[1], 7)
 
 
 # ----------------------------------------------------------------------------
@@ -455,20 +545,7 @@ def make_background():
 # ----------------------------------------------------------------------------
 class Game:
     def __init__(self):
-        pygame.mixer.pre_init(22050, -16, 1, 512)
-        pygame.init()
-        pygame.display.set_caption("FURY FIST")
-        if ANDROID:
-            self.screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
-        else:
-            self.screen = pygame.display.set_mode((960, 540), pygame.RESIZABLE)
-        init_sound()
-        self.canvas = pygame.Surface((W, H))
-        self.clock = pygame.time.Clock()
-        self.bg = make_background()
-        self._fonts = {}
         self.ctl = Controls()
-        self.ctl.build_skins(self.font(40))
         self.show_touch = ANDROID
         self.debug = False
         self.ai = AI()
@@ -479,21 +556,6 @@ class Game:
         self.shake = self.hitstop = 0
         self.fx = []
         self.msg = ""
-
-    # -- helpers -------------------------------------------------------------
-    def font(self, size):
-        if size not in self._fonts:
-            self._fonts[size] = pygame.font.Font(None, size)
-        return self._fonts[size]
-
-    def text(self, c, s, size, pos, color=(255, 255, 255), anchor="center"):
-        font = self.font(size)
-        img, out = font.render(s, True, color), font.render(s, True, (0, 0, 0))
-        r = img.get_rect()
-        setattr(r, anchor, pos)
-        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
-            c.blit(out, r.move(dx, dy))
-        c.blit(img, r)
 
     # -- flow ----------------------------------------------------------------
     def start_match(self):
@@ -512,12 +574,7 @@ class Game:
     def end_round(self):
         a, b = self.p1, self.p2
         timeout = a.hp > 0 and b.hp > 0
-        if a.hp > b.hp:
-            winner = a
-        elif b.hp > a.hp:
-            winner = b
-        else:
-            winner = None
+        winner = a if a.hp > b.hp else b if b.hp > a.hp else None
         self.msg = "TIME UP" if timeout else "K.O.!"
         if winner is None:
             self.msg = "DRAW"
@@ -532,7 +589,7 @@ class Game:
         if a.state != "ko" and b.state != "ko":
             ra, rb = a.hurtbox(), b.hurtbox()
             if ra.colliderect(rb):
-                overlap = min(ra.right, rb.right) - max(ra.left, rb.left)
+                overlap = min(ra.right, rb.right) - max(ra.x, rb.x)
                 d = 1 if a.x < b.x else -1
                 a.x -= d * overlap / 2
                 b.x += d * overlap / 2
@@ -609,134 +666,193 @@ class Game:
                 self.new_round()
 
     # -- rendering -------------------------------------------------------------
-    def draw_hud(self, c):
+    def draw_background(self, g):
+        top, bot = (45, 20, 95), (255, 150, 90)
+        band = 6
+        for y in range(0, GROUND, band):
+            t = y / GROUND
+            g.rect(tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3)), 0, y, W, band + 1)
+        g.circle((255, 225, 130), W / 2, 270, 80)
+        rnd = random.Random(7)
+        x = 0
+        while x < W:                                   # skyline
+            bw, bh = rnd.randint(40, 90), rnd.randint(60, 190)
+            g.rect((32, 20, 52), x, GROUND - bh, min(bw, W - x), bh)
+            for wy in range(GROUND - bh + 10, GROUND - 10, 18):
+                for wx in range(x + 8, x + bw - 8, 14):
+                    if rnd.random() < 0.35 and wx + 6 <= W:
+                        g.rect((255, 210, 110), wx, wy, 6, 8)
+            x += bw
+        g.rect((62, 46, 74), 0, GROUND, W, H - GROUND)      # floor
+        g.rect((95, 70, 100), 0, GROUND, W, 4)
+        for i in range(1, 6):
+            yy = GROUND + i * i * 2 + 4
+            g.line((80, 60, 90), (0, yy), (W, yy), 1)
+        for xe in range(0, W + 1, 100):
+            g.line((80, 60, 90), (W / 2 + (xe - W / 2) / 3.0, GROUND + 4), (xe, H), 1)
+
+    def draw_hud(self, g):
         bw, bh, top = 330, 20, 20
         for f, left in ((self.p1, True), (self.p2, False)):
             bx = 28 if left else W - 28 - bw
-            pygame.draw.rect(c, (15, 15, 25), (bx - 4, top - 4, bw + 8, bh + 8), border_radius=3)
-            pygame.draw.rect(c, (90, 20, 20), (bx, top, bw, bh))
-            lag, cur = int(bw * f.shown_hp / MAX_HP), int(bw * f.hp / MAX_HP)
-            pygame.draw.rect(c, (235, 120, 30), (bx if left else bx + bw - lag, top, lag, bh))
-            pygame.draw.rect(c, (250, 225, 50), (bx if left else bx + bw - cur, top, cur, bh))
-            pygame.draw.rect(c, (255, 255, 255), (bx - 4, top - 4, bw + 8, bh + 8), 2, border_radius=3)
-            self.text(c, f.name, 24, (bx, top + bh + 18) if left else (bx + bw, top + bh + 18),
-                      anchor="midleft" if left else "midright")
+            g.rect((15, 15, 25), bx - 4, top - 4, bw + 8, bh + 8, 3)
+            g.rect((90, 20, 20), bx, top, bw, bh)
+            lag, cur = bw * f.shown_hp / MAX_HP, bw * f.hp / MAX_HP
+            g.rect((235, 120, 30), bx if left else bx + bw - lag, top, lag, bh)
+            g.rect((250, 225, 50), bx if left else bx + bw - cur, top, cur, bh)
+            g.outline((255, 255, 255), bx - 4, top - 4, bw + 8, bh + 8, 2)
+            g.text(f.name, 24, (bx, top + bh + 18) if left else (bx + bw, top + bh + 18),
+                   anchor="midleft" if left else "midright")
             for i in range(WINS_NEEDED):
                 px = bx + 8 + i * 18 if left else bx + bw - 8 - i * 18
-                pygame.draw.circle(c, (255, 220, 0), (px, top + bh + 42), 6, 0 if i < f.wins else 2)
-        pygame.draw.rect(c, (15, 15, 25), (W // 2 - 36, 14, 72, 46), border_radius=4)
+                g.circle((255, 220, 0), px, top + bh + 42, 6, 0 if i < f.wins else 2)
+        g.rect((15, 15, 25), W / 2 - 36, 14, 72, 46, 4)
         secs = max(0, math.ceil(self.timer / FPS))
-        self.text(c, str(secs), 46, (W // 2, 38), (255, 80, 60) if secs <= 10 else (255, 235, 90))
+        g.text(str(secs), 46, (W / 2, 38), (255, 80, 60) if secs <= 10 else (255, 235, 90))
 
-    def draw_fx(self, c):
+    def draw_fx(self, g):
         for x, y, t, blocked in self.fx:
             r = 6 + t * 3
             col = (130, 200, 255) if blocked else (255, 240, 120)
             for k in range(8):
                 ang = k * math.pi / 4
-                p1 = (x + math.cos(ang) * r * 0.45, y + math.sin(ang) * r * 0.45)
-                p2 = (x + math.cos(ang) * r, y + math.sin(ang) * r)
-                pygame.draw.line(c, col, p1, p2, 3)
+                g.line(col, (x + math.cos(ang) * r * 0.45, y + math.sin(ang) * r * 0.45),
+                       (x + math.cos(ang) * r, y + math.sin(ang) * r), 3)
 
-    def draw_debug(self, c):
+    def draw_debug(self, g):
         for f in (self.p1, self.p2):
-            pygame.draw.rect(c, (0, 255, 0), f.hurtbox(), 1)
+            r = f.hurtbox()
+            g.outline((0, 255, 0), r.x, r.y, r.w, r.h, 1)
             if f.state == "attack":
-                pygame.draw.rect(c, (255, 0, 0), f.attack_rect(), 1)
+                r = f.attack_rect()
+                g.outline((255, 0, 0), r.x, r.y, r.w, r.h, 1)
 
-    def render(self):
-        c = self.canvas
-        c.blit(self.bg, (0, 0))
-        self.p2.draw(c)
-        self.p1.draw(c)
+    def render(self, g):
+        self.p2.draw(g)
+        self.p1.draw(g)
         if self.mode == "title":
-            self.text(c, "FURY FIST", 120, (W // 2, 130), (255, 220, 60))
-            self.text(c, "OLD-SCHOOL 2D FIGHTER", 34, (W // 2, 200), (255, 255, 255))
+            g.text("FURY FIST", 120, (W // 2, 130), (255, 220, 60))
+            g.text("OLD-SCHOOL 2D FIGHTER", 34, (W // 2, 200))
             if (self.t // 30) % 2 == 0:
-                self.text(c, "TAP / PRESS ENTER TO START", 40, (W // 2, 290), (255, 255, 255))
-            self.text(c, "Arrows/WASD move   Z punch   X kick   hold BACK to block",
-                      24, (W // 2, 340), (230, 230, 230))
-        else:
-            self.draw_fx(c)
-            if self.debug:
-                self.draw_debug(c)
-            self.draw_hud(c)
-            if self.mode == "intro":
-                if self.t < 60:
-                    self.text(c, "ROUND %d" % self.round, 80, (W // 2, 180))
-                elif self.t < 100:
-                    self.text(c, "FIGHT!", 100, (W // 2, 180), (255, 220, 60))
-            elif self.mode == "ko_wait":
-                self.text(c, self.msg, 110, (W // 2, 180), (255, 80, 60))
-            elif self.mode == "match_end":
-                self.text(c, self.msg, 110, (W // 2, 170), (255, 220, 60))
-                if (self.t // 30) % 2 == 0:
-                    self.text(c, "TAP / PRESS ENTER", 36, (W // 2, 250))
-            if self.show_touch and self.mode in ("fight", "intro"):
-                self.ctl.draw(c)
+                g.text("TAP / PRESS ENTER TO START", 40, (W // 2, 290))
+            g.text("Arrows/WASD move   Z punch   X kick   hold BACK to block",
+                   24, (W // 2, 340), (230, 230, 230))
+            return
+        self.draw_fx(g)
+        if self.debug:
+            self.draw_debug(g)
+        self.draw_hud(g)
+        if self.mode == "intro":
+            if self.t < 60:
+                g.text("ROUND %d" % self.round, 80, (W // 2, 180))
+            elif self.t < 100:
+                g.text("FIGHT!", 100, (W // 2, 180), (255, 220, 60))
+        elif self.mode == "ko_wait":
+            g.text(self.msg, 110, (W // 2, 180), (255, 80, 60))
+        elif self.mode == "match_end":
+            g.text(self.msg, 110, (W // 2, 170), (255, 220, 60))
+            if (self.t // 30) % 2 == 0:
+                g.text("TAP / PRESS ENTER", 36, (W // 2, 250))
+        if self.show_touch and self.mode in ("fight", "intro"):
+            self.ctl.draw(g)
 
-        win = pygame.display.get_surface()
-        ww, wh = win.get_size()
-        sc = min(ww / W, wh / H)
-        size = (max(1, int(W * sc)), max(1, int(H * sc)))
-        sx = random.randint(-self.shake, self.shake) if self.shake else 0
-        sy = random.randint(-self.shake, self.shake) if self.shake else 0
-        win.fill((0, 0, 0))
-        win.blit(pygame.transform.scale(c, size), ((ww - size[0]) // 2 + sx, (wh - size[1]) // 2 + sy))
-        pygame.display.flip()
 
-    # -- main loop -------------------------------------------------------------
-    def quit(self):
-        pygame.quit()
-        sys.exit()
+# ----------------------------------------------------------------------------
+# Kivy glue
+# ----------------------------------------------------------------------------
+class GameWidget(Widget):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.game = Game()
+        self.ctl = self.game.ctl
+        self.gfx = Gfx()
+        self.static = InstructionGroup()     # background, rebuilt only when needed
+        self.dyn = InstructionGroup()        # everything else, rebuilt every frame
+        self.canvas.add(self.static)
+        self.canvas.add(self.dyn)
+        self.bg_key = None
+        self.acc = 0.0
+        self.tap = False
+        init_sound(os.path.join(App.get_running_app().user_data_dir, "sfx"))
+        Window.bind(on_key_down=self._key_down, on_key_up=self._key_up)
+        Clock.schedule_interval(self.tick, 1.0 / FPS)
 
-    def wait_foreground(self):
-        """Android: sleep while the app is in the background."""
-        while True:
-            e = pygame.event.wait()
-            if e.type == pygame.QUIT:
-                self.quit()
-            if e.type == getattr(pygame, "APP_DIDENTERFOREGROUND", -2):
-                return
+    # layout helpers
+    def layout(self):
+        w, h = float(self.width), float(self.height)
+        sc = max(0.01, min(w / W, h / H))
+        return sc, (w - W * sc) / 2, (h - H * sc) / 2
 
-    def events(self):
-        tap = False
-        for e in pygame.event.get():
-            if e.type == pygame.QUIT:
-                self.quit()
-            elif e.type == pygame.KEYDOWN:
-                if e.key == pygame.K_ESCAPE and not ANDROID:
-                    self.quit()
-                elif e.key in (pygame.K_RETURN, pygame.K_SPACE):
-                    tap = True
-                elif e.key == pygame.K_F1:
-                    self.debug = not self.debug
-            elif e.type == getattr(pygame, "APP_WILLENTERBACKGROUND", -1):
-                self.wait_foreground()
-            elif e.type in (pygame.FINGERDOWN, pygame.FINGERMOTION):
-                ww, wh = pygame.display.get_surface().get_size()
-                self.show_touch = True
-                self.ctl.fingers[e.finger_id] = to_logical(e.x * ww, e.y * wh)
-                tap = tap or e.type == pygame.FINGERDOWN
-            elif e.type == pygame.FINGERUP:
-                self.ctl.fingers.pop(e.finger_id, None)
-            elif not ANDROID and e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
-                self.ctl.fingers["mouse"] = to_logical(*e.pos)
-                tap = True
-            elif not ANDROID and e.type == pygame.MOUSEMOTION and e.buttons[0]:
-                self.ctl.fingers["mouse"] = to_logical(*e.pos)
-            elif not ANDROID and e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-                self.ctl.fingers.pop("mouse", None)
-        return tap
+    def logical(self, touch):
+        sc, ox, oy = self.layout()
+        return ((touch.x - ox) / sc, H - (touch.y - oy) / sc)
 
-    def run(self):
-        while True:
-            tap = self.events()
+    # input
+    def on_touch_down(self, touch):
+        self.ctl.fingers[touch.uid] = self.logical(touch)
+        self.tap = True
+        if getattr(touch, "device", "") != "mouse":
+            self.game.show_touch = True
+        return True
+
+    def on_touch_move(self, touch):
+        if touch.uid in self.ctl.fingers:
+            self.ctl.fingers[touch.uid] = self.logical(touch)
+        return True
+
+    def on_touch_up(self, touch):
+        self.ctl.fingers.pop(touch.uid, None)
+        return True
+
+    def _key_down(self, window, key, *args):
+        self.ctl.keys.add(key)
+        if key in (13, 271, 32):          # enter, keypad enter, space
+            self.tap = True
+        elif key == 282:                  # F1
+            self.game.debug = not self.game.debug
+        return False
+
+    def _key_up(self, window, key, *args):
+        self.ctl.keys.discard(key)
+        return False
+
+    # main loop: fixed 60 Hz logic, one draw per frame
+    def tick(self, dt):
+        self.acc = min(self.acc + dt, 0.25)
+        step = 1.0 / FPS
+        while self.acc >= step:
+            self.acc -= step
             self.ctl.update()
-            self.step(tap)
-            self.render()
-            self.clock.tick(FPS)
+            tap, self.tap = self.tap, False
+            self.game.step(tap)
+        self.draw()
+
+    def draw(self):
+        sc, ox, oy = self.layout()
+        g = self.game
+        s = g.shake
+        sx = random.randint(-s, s) if s else 0
+        sy = random.randint(-s, s) if s else 0
+        ox, oy = ox + sx * sc, oy - sy * sc
+        key = (self.width, self.height, sx, sy)
+        if key != self.bg_key:
+            self.bg_key = key
+            self.gfx.begin(self.static, sc, ox, oy)
+            g.draw_background(self.gfx)
+        self.gfx.begin(self.dyn, sc, ox, oy)
+        g.render(self.gfx)
+
+
+class FuryFistApp(App):
+    title = "Fury Fist"
+
+    def build(self):
+        Window.clearcolor = (0, 0, 0, 1)
+        return GameWidget()
+
+    def on_pause(self):
+        return True       # keep the app alive when it goes to the background
 
 
 if __name__ == "__main__":
-    Game().run()
+    FuryFistApp().run()
