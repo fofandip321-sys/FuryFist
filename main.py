@@ -1,10 +1,13 @@
-"""FURY FIST - an old-school 2D fighting game (Kivy).
+"""FURY FIST - an old-school 2D fighting game (Kivy), with pixel-art fighters.
 
 Runs on desktop (python main.py) and on Android (built with Buildozer).
 
-Desktop controls: Arrows / WASD move, Z or J = punch, X or K = kick,
+Desktop controls: Arrows / WASD move, Z or J = light slash, X or K = heavy slash,
 hold BACK to block, hold DOWN to crouch, F1 = show hitboxes.
 Touch controls: on-screen buttons (shown automatically on Android).
+
+Sprites live in assets/<character>/*.png (horizontal strips of equal-sized frames).
+If they are missing the game falls back to simple drawn fighters.
 """
 import math
 import os
@@ -25,10 +28,11 @@ if not ANDROID:                       # must be set before the window is created
 from kivy.app import App  # noqa: E402
 from kivy.clock import Clock  # noqa: E402
 from kivy.core.audio import SoundLoader  # noqa: E402
+from kivy.core.image import Image as CoreImage  # noqa: E402
 from kivy.core.text import Label as CoreLabel  # noqa: E402
 from kivy.core.window import Window  # noqa: E402
-from kivy.graphics import (Color, Ellipse, InstructionGroup, Line, Rectangle,  # noqa: E402
-                           RoundedRectangle, Triangle)
+from kivy.graphics import (Color, Ellipse, InstructionGroup, Line, PopMatrix,  # noqa: E402
+                           PushMatrix, Rectangle, Rotate, RoundedRectangle, Triangle)
 from kivy.uix.widget import Widget  # noqa: E402
 
 W, H = 800, 450          # logical resolution; scaled to fit any screen
@@ -41,18 +45,10 @@ GRAV = 0.75
 ROUND_SECONDS = 60
 WINS_NEEDED = 2
 
-# y0/y1 are relative to the attacker's feet (negative = up).
-# Punches are high (a crouching opponent ducks them); kicks are low (you can jump them).
-MOVES = {
-    "punch": dict(startup=4, active=4, recover=9, dmg=6, reach=58,
-                  y0=-100, y1=-74, hitstun=15, blockstun=8, knock=4.0),
-    "kick": dict(startup=7, active=5, recover=14, dmg=11, reach=76,
-                 y0=-64, y1=-24, hitstun=21, blockstun=11, knock=7.0),
-}
-
 SKIN = (238, 196, 150)
 OUTLINE = (20, 15, 25)
 SHADOW = (35, 28, 45)
+ASSET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 
 
 class Rect:
@@ -78,6 +74,136 @@ class Rect:
 
     def inflate(self, dx, dy):
         return Rect(self.x - dx / 2, self.y - dy / 2, self.w + dx, self.h + dy)
+
+
+# ----------------------------------------------------------------------------
+# Characters: sprite sheets + move data
+# ----------------------------------------------------------------------------
+def move(anim, n, ticks, first, nact, hold=0, **stats):
+    """A move built from an animation of n frames.
+
+    ticks  = game frames each sprite frame is shown for
+    first  = first sprite frame that can hurt (the slash appears here)
+    nact   = number of sprite frames that can hurt
+    hold   = extra game frames spent recovering on the last frame
+    """
+    d = dict(anim=anim, ticks=ticks, startup=first * ticks, active=nact * ticks,
+             recover=(n - first - nact) * ticks + hold)
+    d.update(stats)
+    return d
+
+
+# anims: name -> (file, number of frames, game frames per sprite frame)
+CHAR_DEFS = {
+    "samurai": dict(
+        name="SAMURAI", folder="samurai", fw=96, fh=96, feet=81, cx=47.3, scale=3.3,
+        body=(200, 40, 40), accent=(255, 255, 255),
+        anims={
+            "idle": ("idle.png", 10, 6),
+            "walk": ("run.png", 16, 2),
+            "hurt": ("hurt.png", 4, 3),
+            "attack": ("attack1.png", 7, 2),
+        },
+        air_frame=("walk", 4),          # no jump art: hold a mid-stride run frame
+        # x of the feet in every attack frame, so the body stays under its hitbox
+        pin={"attack": [52.8, 52.8, 52.5, 52.5, 59.8, 56.2, 56.2]},
+        moves={
+            "light": move("attack", 7, 2, 4, 2, hold=6, dmg=6, reach=80, y0=-100, y1=-60,
+                          hitstun=15, blockstun=8, knock=4.0, lunge=3.0),
+            "heavy": move("attack", 7, 3, 4, 2, hold=10, dmg=12, reach=90, y0=-75, y1=-15,
+                          hitstun=21, blockstun=11, knock=7.0, lunge=5.0),
+        },
+    ),
+    "knight": dict(
+        name="KNIGHT", folder="knight", fw=112, fh=96, feet=84, cx=53.3, scale=3.3,
+        body=(60, 110, 210), accent=(255, 200, 60),
+        anims={
+            "idle": ("idle.png", 14, 5),
+            "walk": ("walk.png", 8, 3),
+            "hurt": ("hurt.png", 8, 2),
+            "block": ("block.png", 6, 2),
+            "death": ("death.png", 15, 5),
+            "jump_start": ("jump_start.png", 3, 5),
+            "jump_mid": ("jump_transition.png", 3, 5),
+            "jump_fall": ("jump_fall.png", 3, 5),
+            "attack1": ("attack1.png", 8, 2),
+            "attack2": ("attack2.png", 9, 2),
+            "attack3": ("attack3.png", 11, 3),
+        },
+        pin={
+            "attack1": [53.2, 55.2, 53.9, 60.7, 60.6, 59.1, 58.9, 57.0],
+            "attack2": [55.4, 54.0, 54.5, 54.9, 55.6, 54.7, 56.9, 57.1, 57.4],
+            "attack3": [56.9, 54.5, 52.8, 54.0, 69.9, 68.8, 62.4, 61.6, 59.0, 56.8, 57.9],
+        },
+        moves={
+            "light": move("attack1", 8, 2, 3, 2, hold=4, dmg=6, reach=70, y0=-95, y1=-55,
+                          hitstun=15, blockstun=8, knock=4.0, lunge=3.0),
+            "heavy": move("attack3", 11, 3, 4, 2, dmg=13, reach=58, y0=-140, y1=-30,
+                          hitstun=21, blockstun=11, knock=7.0, lunge=6.0),
+            "air_light": move("attack2", 9, 2, 4, 2, dmg=7, reach=70, y0=-80, y1=35,
+                              hitstun=15, blockstun=8, knock=4.0),
+            "air_heavy": move("attack2", 9, 3, 4, 2, dmg=11, reach=78, y0=-80, y1=40,
+                              hitstun=20, blockstun=10, knock=6.0),
+        },
+    ),
+}
+CHAR_ORDER = ["samurai", "knight"]
+
+
+class Strip:
+    """One animation: a horizontal strip of equal-sized frames, plus mirrored copies."""
+
+    def __init__(self, path, n, fw, fh):
+        tex = CoreImage(path).texture
+        if tex.width < n * fw or tex.height < fh:
+            raise ValueError("%s is smaller than expected" % path)
+        tex.mag_filter = "nearest"          # crisp pixel art
+        tex.min_filter = "nearest"
+        self.n = n
+        self.right = [tex.get_region(i * fw, 0, fw, fh) for i in range(n)]
+        self.left = []
+        for i in range(n):
+            r = tex.get_region(i * fw, 0, fw, fh)
+            r.flip_horizontal()
+            self.left.append(r)
+
+
+class Char:
+    def __init__(self, key, d):
+        self.key, self.name = key, d["name"]
+        self.folder, self.fw, self.fh = d["folder"], d["fw"], d["fh"]
+        self.feet, self.cx, self.scale = d["feet"], d["cx"], d["scale"]
+        self.body, self.accent = d["body"], d["accent"]
+        self.anims = d["anims"]
+        self.air_frame = d.get("air_frame")
+        self.pin = d.get("pin", {})
+        self.moves = dict(d["moves"])
+        for n in ("light", "heavy"):    # characters without special air art reuse the ground move
+            self.moves.setdefault("air_" + n, dict(self.moves[n], y1=max(self.moves[n]["y1"], 30)))
+        self.strips = None
+
+    def load(self):
+        try:
+            self.strips = {name: Strip(os.path.join(ASSET_DIR, self.folder, f), n, self.fw, self.fh)
+                           for name, (f, n, _t) in self.anims.items()}
+        except Exception as exc:          # missing/odd files: use drawn placeholder fighters
+            print("sprites unavailable for", self.key, "-", exc)
+            self.strips = None
+
+    def blit(self, g, anim, idx, x, y, facing, sy=1.0, tint=(255, 255, 255), angle=0, scale=None):
+        """Draw frame idx of anim with the feet at (x, y)."""
+        strip = self.strips[anim]
+        tex = (strip.right if facing == 1 else strip.left)[idx % strip.n]
+        s = scale or self.scale
+        pin = self.pin.get(anim)
+        cx = pin[idx % len(pin)] if pin else self.cx
+        off = cx if facing == 1 else self.fw - cx
+        g.image(tex, x - off * s, y - self.feet * s * sy, self.fw * s, self.fh * s * sy,
+                tint, angle, (x, y - 15))
+
+    def idle_frame(self, tick):
+        _f, n, ticks = self.anims["idle"]
+        return (tick // ticks) % n
 
 
 # ----------------------------------------------------------------------------
@@ -147,6 +273,16 @@ class Gfx:
         self.color(c)
         self.g.add(Triangle(points=[self.X(p1[0]), self.Y(p1[1]), self.X(p2[0]), self.Y(p2[1]),
                                     self.X(p3[0]), self.Y(p3[1])]))
+
+    def image(self, tex, x, y, w, h, tint=(255, 255, 255), angle=0, origin=None):
+        """Draw a texture with its top-left corner at logical (x, y)."""
+        self.color(tint)
+        if angle:
+            self.g.add(PushMatrix())
+            self.g.add(Rotate(angle=angle, origin=(self.X(origin[0]), self.Y(origin[1]))))
+        self.g.add(Rectangle(texture=tex, pos=(self.X(x), self.Y(y + h)), size=(w * self.sc, h * self.sc)))
+        if angle:
+            self.g.add(PopMatrix())
 
     def text(self, s, size, pos, color=(255, 255, 255), anchor="center"):
         if not s:
@@ -240,8 +376,8 @@ class Controls(Pad):
         "right": (275, 100),  # right arrow, d
         "up": (273, 119),     # up arrow, w
         "down": (274, 115),   # down arrow, s
-        "punch": (122, 106),  # z, j
-        "kick": (120, 107),   # x, k
+        "light": (122, 106),  # z, j
+        "heavy": (120, 107),  # x, k
     }
 
     def __init__(self):
@@ -254,8 +390,8 @@ class Controls(Pad):
             "down": Rect(cx - s // 2, cy - s // 2 + s + g, s, s),
             "left": Rect(cx - s // 2 - s - g, cy - s // 2, s, s),
             "right": Rect(cx - s // 2 + s + g, cy - s // 2, s, s),
-            "punch": Rect(W - 205, 345, 90, 90),
-            "kick": Rect(W - 100, 300, 90, 90),
+            "light": Rect(W - 205, 345, 90, 90),
+            "heavy": Rect(W - 100, 300, 90, 90),
         }
 
     def update(self):
@@ -273,8 +409,8 @@ class Controls(Pad):
             g.rect((255, 255, 255, 120 if on else 50), r.x, r.y, r.w, r.h, 14)
             g.outline((255, 255, 255, 170), r.x, r.y, r.w, r.h, 3, 14)
             cx, cy = r.x + r.w / 2, r.y + r.h / 2
-            if name in ("punch", "kick"):
-                g.text("P" if name == "punch" else "K", 40, (cx, cy))
+            if name in ("light", "heavy"):
+                g.text(name.upper(), 26, (cx, cy))
                 continue
             col = (255, 255, 255, 210)
             if name == "up":
@@ -298,15 +434,15 @@ class AI:
 
     def pick(self, dist, foe):
         r = random.random()
-        if foe.state == "attack" and dist < 115 and r < 0.6:
+        if foe.state == "attack" and dist < 125 and r < 0.6:
             self.mode = "block"
-        elif dist > 190:
+        elif dist > 210:
             self.mode = "approach" if r < .7 else "jump" if r < .82 else "wait"
-        elif dist > 95:
-            self.mode = ("approach" if r < .3 else "kick" if r < .55 else
+        elif dist > 110:
+            self.mode = ("approach" if r < .3 else "heavy" if r < .55 else
                          "wait" if r < .75 else "retreat" if r < .88 else "jump")
         else:
-            self.mode = ("punch" if r < .35 else "kick" if r < .52 else
+            self.mode = ("light" if r < .35 else "heavy" if r < .52 else
                          "block" if r < .7 else "retreat" if r < .85 else "crouch")
         self.t = random.randint(10, 28)
         self.fresh = True
@@ -315,7 +451,7 @@ class AI:
         pad = Pad()
         dist = abs(foe.x - me.x)
         toward, away = ("right", "left") if foe.x > me.x else ("left", "right")
-        if self.t <= 0 or (foe.state == "attack" and dist < 115 and self.mode != "block"
+        if self.t <= 0 or (foe.state == "attack" and dist < 125 and self.mode != "block"
                            and random.random() < 0.07):
             self.pick(dist, foe)
         self.t -= 1
@@ -329,10 +465,10 @@ class AI:
         elif m == "jump":
             pad.held.update(("up", toward))
         if self.fresh:
-            if m == "punch":
-                pad.pressed.add("punch")
-            elif m in ("kick", "crouch"):
-                pad.pressed.add("kick")
+            if m == "light":
+                pad.pressed.add("light")
+            elif m in ("heavy", "crouch"):
+                pad.pressed.add("heavy")
         self.fresh = False
         return pad
 
@@ -340,12 +476,20 @@ class AI:
 # ----------------------------------------------------------------------------
 # Fighter
 # ----------------------------------------------------------------------------
+def limb(g, color, a, b, w):
+    g.line(color, a, b, w)
+
+
 class Fighter:
-    def __init__(self, x, facing, body, accent, name):
+    def __init__(self, x, facing, char):
         self.sx, self.sf = x, facing
-        self.body, self.accent, self.name = body, accent, name
         self.wins = 0
+        self.set_char(char)
         self.reset()
+
+    def set_char(self, char):
+        self.char = char
+        self.name, self.body, self.accent = char.name, char.body, char.accent
 
     def reset(self):
         self.x, self.y = float(self.sx), float(GROUND)
@@ -355,8 +499,10 @@ class Fighter:
         self.shown_hp = float(MAX_HP)
         self.state = "idle"      # idle | attack | hit | block | ko
         self.t = 0
-        self.stun = 0
-        self.move = None
+        self.stun = self.stun_total = 0
+        self.ko_t = 0
+        self.move = None         # "light" / "heavy" while attacking
+        self.cur = None          # the move data of the current attack
         self.landed = False      # current attack already connected
         self.crouch = False
         self.back_held = False
@@ -373,26 +519,27 @@ class Fighter:
         return Rect(self.x - 20, self.y - h, 40, h)
 
     def attack_rect(self):
-        m = MOVES[self.move]
+        m = self.cur
         a = self.x + self.facing * 15
         b = self.x + self.facing * (20 + m["reach"])
         left, right = min(a, b), max(a, b)
         return Rect(left, self.y + m["y0"], right - left, m["y1"] - m["y0"])
 
     def start(self, name):
+        self.cur = self.char.moves[name if self.grounded else "air_" + name]
         self.state, self.move, self.t, self.landed = "attack", name, 0, False
-        if self.grounded:
-            self.vx = 0.0
+        self.vx = self.facing * self.cur.get("lunge", 0.0) if self.grounded else self.vx
         play("whoosh")
 
     def hurt(self, dmg, direction, stun, knock, blocked):
+        self.stun = self.stun_total = stun
         if blocked:
             self.hp = max(1, self.hp - max(1, dmg // 4))   # chip damage can't KO
-            self.state, self.stun = "block", stun
+            self.state = "block"
             self.vx = direction * knock * 0.8
             return
         self.hp -= dmg
-        self.state, self.stun, self.move = "hit", stun, None
+        self.state, self.move, self.cur = "hit", None, None
         self.crouch = False
         self.vx = direction * knock
         if not self.grounded:
@@ -400,6 +547,7 @@ class Fighter:
         if self.hp <= 0:
             self.hp = 0
             self.state = "ko"
+            self.ko_t = 0
             self.vx = direction * 6.0
             self.vy = -9.0
 
@@ -411,6 +559,7 @@ class Fighter:
         self.back_held = back in pad.held
 
         if self.state == "ko":
+            self.ko_t += 1
             self.x += self.vx
             if self.grounded:
                 self.vx *= 0.9
@@ -425,9 +574,9 @@ class Fighter:
             self.x += self.vx
             if self.grounded:
                 self.vx *= 0.8
-            m = MOVES[self.move]
+            m = self.cur
             if self.t >= m["startup"] + m["active"] + m["recover"]:
-                self.state, self.move = "idle", None
+                self.state, self.move, self.cur = "idle", None, None
 
         if self.state == "idle":
             if self.grounded:
@@ -440,10 +589,10 @@ class Fighter:
                     if "up" in pad.held:
                         self.vy = JUMP_V
             self.x += self.vx
-            if "punch" in pad.pressed:
-                self.start("punch")
-            elif "kick" in pad.pressed:
-                self.start("kick")
+            if "light" in pad.pressed:
+                self.start("light")
+            elif "heavy" in pad.pressed:
+                self.start("heavy")
 
         if self.y < GROUND or self.vy < 0:
             self.crouch = False if self.state != "block" else self.crouch
@@ -459,84 +608,78 @@ class Fighter:
 
     # -- drawing -------------------------------------------------------------
     def draw(self, g):
+        sw = max(16, 60 - int((GROUND - self.y) / 3))
+        g.ellipse(SHADOW, self.x - sw / 2, GROUND - 5, sw, 10)
+        if self.char.strips is None:
+            self.draw_placeholder(g)
+            return
+        c, a, f = self.char, self.char.anims, self.facing
+        sy, tint, angle = 1.0, (255, 255, 255), 0
+        if self.state == "ko":
+            if "death" in a:
+                anim = "death"
+                idx = min(a[anim][1] - 1, self.ko_t // a[anim][2])
+            elif self.grounded:                       # no death art: lie down
+                anim, idx, angle = "hurt", a["hurt"][1] - 1, (90 if f == 1 else -90)
+            else:
+                anim, idx = "hurt", 1
+        elif self.state == "hit":
+            anim, n = "hurt", a["hurt"][1]
+            idx = min(n - 1, int(n * (1 - self.stun / max(1, self.stun_total))))
+        elif self.state == "block":
+            if "block" in a:
+                anim, n = "block", a["block"][1]
+                idx = min(n - 1, int(n * (1 - self.stun / max(1, self.stun_total))))
+            else:                                      # no block art: tint the idle pose
+                anim, idx, tint = "idle", 0, (150, 180, 255)
+        elif self.state == "attack":
+            anim = self.cur["anim"]
+            idx = min(a[anim][1] - 1, self.t // self.cur["ticks"])
+        elif not self.grounded:
+            if "jump_start" in a:
+                anim = "jump_start" if self.vy < -5 else "jump_mid" if self.vy < 4 else "jump_fall"
+                idx = (self.anim // a[anim][2]) % a[anim][1]
+            else:
+                anim, idx = c.air_frame
+        elif self.crouch:
+            anim, idx, sy = "idle", 0, 0.78                # no crouch art: squash the idle pose
+        else:
+            anim = "walk" if abs(self.vx) > 0.1 else "idle"
+            idx = (self.anim // a[anim][2]) % a[anim][1]
+        c.blit(g, anim, idx, self.x, self.y, f, sy, tint, angle)
+
+    def draw_placeholder(self, g):
+        """Simple drawn fighter, used only if the sprite files are missing."""
         f = self.facing
         x, y = self.x, self.y
-        sw = max(16, 60 - int((GROUND - y) / 3))
-        g.ellipse(SHADOW, x - sw / 2, GROUND - 5, sw, 10)
         pants = tuple(int(v * 0.55) for v in self.body)
         flash = self.state in ("hit", "ko") and (self.anim // 3) % 2 == 0
         gi = (255, 255, 255) if flash else self.body
-
-        if self.state == "ko" and self.grounded:      # lying on the floor
+        if self.state == "ko" and self.grounded:
             def seg(a, b, color, th):
                 x0, x1 = sorted((x + f * a, x + f * b))
                 g.rect(color, x0, y - th, x1 - x0, th, 5)
             seg(-40, 8, gi, 22)
             seg(8, 46, pants, 18)
-            hx, hy = x - f * 52, y - 14
-            g.circle(SKIN, hx, hy, 13)
-            g.rect(self.accent, hx - 3, hy - 13, 6, 26)
+            g.circle(SKIN, x - f * 52, y - 14, 13)
             return
-
         crouch = self.crouch and self.grounded
         h = 72 if crouch else 108
-        lean = -f * 6 if self.state == "hit" else 0
-        walking = self.state == "idle" and self.grounded and abs(self.vx) > 0.1
-        walk = math.sin(self.anim * 0.4) * 9 if walking else 0
-        m = MOVES.get(self.move) if self.move else None
+        hip_y, sh_y = y - h * 0.42, y - h * 0.78
+        m = self.cur
         ext = 0.0
         if self.state == "attack" and m:
-            su, ac, rc = m["startup"], m["active"], m["recover"]
-            if self.t < su:
-                ext = 0.3 + 0.7 * self.t / su
-            elif self.t < su + ac:
-                ext = 1.0
-            else:
-                ext = max(0.0, 1 - (self.t - su - ac) / rc)
-
-        hip_y = y - h * 0.42
-        sh_y = y - h * 0.78
-        hip = (x + lean * 0.5, hip_y)
-        shoulder = (x + lean, sh_y)
-
-        if not self.grounded:
-            back_foot, front_foot = (x - f * 12, y - 16), (x + f * 14, y - 8)
-        elif crouch:
-            back_foot, front_foot = (x - f * 22, y), (x + f * 22, y)
-        else:
-            back_foot, front_foot = (x - f * 16 - walk, y), (x + f * 16 + walk, y)
-        if self.state == "attack" and self.move == "kick":
-            front_foot = (x + f * (20 + m["reach"] * 0.9 * ext), hip_y + 2)
-
-        # back arm + back leg
-        g.line(SKIN, shoulder, (x + f * 8 + lean, sh_y + 16), 9)
-        g.line(pants, hip, back_foot, 13)
-        # torso
-        top = y - h + 26
-        th = max(10.0, hip_y - top)
-        tx = x + lean * 0.7 - 17
-        g.rect(gi, tx, top, 34, th, 6)
-        g.outline(OUTLINE, tx, top, 34, th, 2, 6)
-        g.rect(self.accent, tx, top + th - 8, 34, 6)
-        # front leg + feet
-        g.line(pants, hip, front_foot, 13)
-        for ft in (back_foot, front_foot):
-            g.ellipse(OUTLINE, ft[0] - 9, ft[1] - 5, 18, 9)
-        # head
-        hx, hy = x + lean, y - h + 13
-        g.circle(SKIN, hx, hy, 13)
-        g.ellipse((25, 20, 20), hx - 13, hy - 16, 26, 13)
-        g.rect(self.accent, hx - 13, hy - 4, 26, 5)
-        g.line(self.accent, (hx - f * 12, hy - 2), (hx - f * 26, hy - 2 + math.sin(self.anim * 0.3) * 4), 4)
-        g.circle(OUTLINE, hx + f * 6, hy + 1, 2)
-        # front arm
-        if self.state == "attack" and self.move == "punch":
-            fist = (x + f * (18 + m["reach"] * ext), sh_y)
-        elif self.state == "block":
-            fist = (x + f * 16 + lean, y - h + 24)
-        else:
-            fist = (x + f * 20 + lean, sh_y + 12)
-        g.line(SKIN, shoulder, fist, 10)
+            su, ac = m["startup"], m["active"]
+            ext = (0.3 + 0.7 * self.t / su) if self.t < su else 1.0 if self.t < su + ac else \
+                max(0.0, 1 - (self.t - su - ac) / max(1, m["recover"]))
+        foot_b, foot_f = (x - f * 16, y), (x + f * 16, y)
+        g.line(pants, (x, hip_y), foot_b, 13)
+        g.rect(gi, x - 17, y - h + 26, 34, hip_y - (y - h + 26), 6)
+        g.line(pants, (x, hip_y), foot_f, 13)
+        g.circle(SKIN, x, y - h + 13, 13)
+        g.rect(self.accent, x - 13, y - h + 9, 26, 5)
+        fist = (x + f * (18 + (m["reach"] * 0.7 if m else 0) * ext), sh_y + (0 if m else 12))
+        g.line(SKIN, (x, sh_y), fist, 10)
         g.circle(self.accent, fist[0], fist[1], 7)
 
 
@@ -548,9 +691,14 @@ class Game:
         self.ctl = Controls()
         self.show_touch = ANDROID
         self.debug = False
+        self.chars = {k: Char(k, d) for k, d in CHAR_DEFS.items()}
+        for ch in self.chars.values():
+            ch.load()
         self.ai = AI()
-        self.p1 = Fighter(230, 1, (200, 40, 40), (255, 255, 255), "KAGE")
-        self.p2 = Fighter(570, -1, (40, 90, 200), (255, 220, 0), "RUSH")
+        self.p1 = Fighter(230, 1, self.chars["samurai"])
+        self.p2 = Fighter(570, -1, self.chars["knight"])
+        self.cards = [Rect(90, 105, 260, 275), Rect(450, 105, 260, 275)]
+        self.sel = 0
         self.mode, self.t = "title", 0
         self.round, self.timer = 1, ROUND_SECONDS * FPS
         self.shake = self.hitstop = 0
@@ -558,7 +706,17 @@ class Game:
         self.msg = ""
 
     # -- flow ----------------------------------------------------------------
+    def to_title(self):
+        self.p1.set_char(self.chars["samurai"])
+        self.p2.set_char(self.chars["knight"])
+        self.p1.reset()
+        self.p2.reset()
+        self.mode, self.t = "title", 0
+
     def start_match(self):
+        mine, theirs = CHAR_ORDER[self.sel], CHAR_ORDER[1 - self.sel]
+        self.p1.set_char(self.chars[mine])
+        self.p2.set_char(self.chars[theirs])
         self.p1.wins = self.p2.wins = 0
         self.round = 1
         self.new_round()
@@ -599,7 +757,7 @@ class Game:
     def resolve(self, att, dfn):
         if att.state != "attack" or att.landed or dfn.state == "ko":
             return
-        m = MOVES[att.move]
+        m = att.cur
         if not (m["startup"] <= att.t < m["startup"] + m["active"]):
             return
         if not att.attack_rect().colliderect(dfn.hurtbox()):
@@ -617,15 +775,32 @@ class Game:
         if att.grounded and (blocked or dfn.x <= 31 or dfn.x >= W - 31):
             att.vx = -att.facing * (3.0 if not blocked else 2.0)   # pushback / corner pressure
 
-    def step(self, tap):
+    def step(self, tap, tap_pos=None):
         self.t += 1
+        if self.mode in ("title", "select"):
+            self.p1.anim += 1
+            self.p2.anim += 1
         if self.mode == "title":
             if tap:
+                self.mode, self.t = "select", 0
+            return
+        if self.mode == "select":
+            if "left" in self.ctl.pressed:
+                self.sel = 0
+            if "right" in self.ctl.pressed:
+                self.sel = 1
+            if tap_pos is not None:
+                for i, r in enumerate(self.cards):
+                    if r.collidepoint(tap_pos):
+                        self.sel = i
+                        self.start_match()
+                        return
+            elif tap:
                 self.start_match()
             return
         if self.mode == "match_end":
             if self.t > 60 and tap:
-                self.mode, self.t = "title", 0
+                self.to_title()
             return
 
         for fx in self.fx:
@@ -727,16 +902,34 @@ class Game:
                 r = f.attack_rect()
                 g.outline((255, 0, 0), r.x, r.y, r.w, r.h, 1)
 
+    def render_select(self, g):
+        g.text("CHOOSE YOUR FIGHTER", 56, (W // 2, 55))
+        for i, key in enumerate(CHAR_ORDER):
+            r, ch = self.cards[i], self.chars[key]
+            chosen = i == self.sel
+            g.rect((10, 8, 25, 170), r.x, r.y, r.w, r.h, 12)
+            g.outline((255, 220, 60) if chosen else (255, 255, 255, 110), r.x, r.y, r.w, r.h,
+                      5 if chosen else 2, 12)
+            cx = r.x + r.w / 2
+            g.ellipse(SHADOW, cx - 50, r.bottom - 62, 100, 18)
+            if ch.strips:
+                ch.blit(g, "idle", ch.idle_frame(self.t), cx, r.bottom - 53, 1, scale=3.4)
+            g.text(ch.name, 38, (cx, r.y + 32), (255, 220, 60) if chosen else (255, 255, 255))
+        g.text("TAP A FIGHTER  /  ARROWS + ENTER", 26, (W // 2, 415), (230, 230, 230))
+
     def render(self, g):
+        if self.mode == "select":
+            self.render_select(g)
+            return
         self.p2.draw(g)
         self.p1.draw(g)
         if self.mode == "title":
-            g.text("FURY FIST", 120, (W // 2, 130), (255, 220, 60))
-            g.text("OLD-SCHOOL 2D FIGHTER", 34, (W // 2, 200))
+            g.text("FURY FIST", 120, (W // 2, 120), (255, 220, 60))
+            g.text("OLD-SCHOOL 2D FIGHTER", 34, (W // 2, 190))
             if (self.t // 30) % 2 == 0:
-                g.text("TAP / PRESS ENTER TO START", 40, (W // 2, 290))
-            g.text("Arrows/WASD move   Z punch   X kick   hold BACK to block",
-                   24, (W // 2, 340), (230, 230, 230))
+                g.text("TAP / PRESS ENTER TO START", 40, (W // 2, 262))
+            g.text("Arrows/WASD move   Z light   X heavy   hold BACK to block",
+                   22, (W // 2, 425), (230, 230, 230))
             return
         self.draw_fx(g)
         if self.debug:
@@ -763,6 +956,7 @@ class Game:
 class GameWidget(Widget):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        init_sound(os.path.join(App.get_running_app().user_data_dir, "sfx"))
         self.game = Game()
         self.ctl = self.game.ctl
         self.gfx = Gfx()
@@ -773,7 +967,7 @@ class GameWidget(Widget):
         self.bg_key = None
         self.acc = 0.0
         self.tap = False
-        init_sound(os.path.join(App.get_running_app().user_data_dir, "sfx"))
+        self.tap_pos = None
         Window.bind(on_key_down=self._key_down, on_key_up=self._key_up)
         Clock.schedule_interval(self.tick, 1.0 / FPS)
 
@@ -789,8 +983,9 @@ class GameWidget(Widget):
 
     # input
     def on_touch_down(self, touch):
-        self.ctl.fingers[touch.uid] = self.logical(touch)
-        self.tap = True
+        pos = self.logical(touch)
+        self.ctl.fingers[touch.uid] = pos
+        self.tap, self.tap_pos = True, pos
         if getattr(touch, "device", "") != "mouse":
             self.game.show_touch = True
         return True
@@ -807,7 +1002,7 @@ class GameWidget(Widget):
     def _key_down(self, window, key, *args):
         self.ctl.keys.add(key)
         if key in (13, 271, 32):          # enter, keypad enter, space
-            self.tap = True
+            self.tap, self.tap_pos = True, None
         elif key == 282:                  # F1
             self.game.debug = not self.game.debug
         return False
@@ -823,8 +1018,9 @@ class GameWidget(Widget):
         while self.acc >= step:
             self.acc -= step
             self.ctl.update()
-            tap, self.tap = self.tap, False
-            self.game.step(tap)
+            tap, pos = self.tap, self.tap_pos
+            self.tap, self.tap_pos = False, None
+            self.game.step(tap, pos)
         self.draw()
 
     def draw(self):
